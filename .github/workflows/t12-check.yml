@@ -1,0 +1,89 @@
+# The ai family's reusable PULL REQUEST CHECK for T12 (the T12 counterpart of T8's build-and-test). LOCAL TEMPLATE:
+# published in the ai family's platform repository only after review, as .github/workflows/t12-check.yml (T12's own
+# workflow names; the catalogue's t12.template.json, checkWorkflow). Its rules are checked by
+# test/t12-dev-deploy-workflow.test.ts.
+#
+# One job, no identity, no secrets, no environment: it reads the pull request's agent folder and runs the platform's
+# own checker (release-dev-ci.ts check, at the pinned platform commit) on it: agent.yaml in the allowed form, an allowed
+# model and the platform guardrail, a smoke question in the evals, and (dev path, F4) no tools and no knowledge. Nothing
+# from the solution repository is run. The checker's runner (tsx) is installed from the platform's committed
+# solution/t12/package-lock.json with npm ci, install scripts off.
+name: check
+
+on:
+  workflow_call:
+    inputs:
+      agent-directory:
+        description: Folder of the agent (agent.yaml, instructions.md, evals.jsonl)
+        type: string
+        required: true
+      platform-repository:
+        description: owner/name of the platform workflow repository T12 is published in
+        type: string
+        required: true
+      platform-sha:
+        description: The full commit SHA of the platform repository this workflow is called at
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      AGENT_DIR: ${{ inputs.agent-directory }}
+      PLATFORM_REPOSITORY: ${{ inputs.platform-repository }}
+      PLATFORM_SHA: ${{ inputs.platform-sha }}
+    steps:
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          [[ "$AGENT_DIR" =~ ^[A-Za-z0-9._/-]{1,150}$ && "$AGENT_DIR" != *..* ]] || { echo "agent-directory must be a plain path"; exit 1; }
+          [[ "$PLATFORM_REPOSITORY" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "platform-repository must be owner/name"; exit 1; }
+          [[ "$PLATFORM_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "platform-sha must be a full commit SHA"; exit 1; }
+
+      - name: Check out the pull request
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          path: solution
+          persist-credentials: false
+
+      - name: Check out the platform's T12 code
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ inputs.platform-repository }}
+          ref: ${{ inputs.platform-sha }}
+          path: platform
+          persist-credentials: false
+          sparse-checkout: solution/t12
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+
+      # The same install as t12-deploy.yml: only from the platform's committed lock file, npm ci, no install scripts.
+      - name: Install the platform's T12 runner (npm ci from the committed lock file, install scripts off)
+        run: |
+          set -euo pipefail
+          lock=platform/solution/t12/package-lock.json
+          [[ -f "$lock" && -f platform/solution/t12/package.json ]] || { echo "the platform's solution/t12 has no package.json and lock file"; exit 1; }
+          [[ "$(jq -r '.scripts // {} | length' platform/solution/t12/package.json)" == "0" ]] || { echo "solution/t12/package.json must have no scripts"; exit 1; }
+          [[ "$(jq -r '.lockfileVersion' "$lock")" == "3" ]] || { echo "the lock file must be lockfileVersion 3"; exit 1; }
+          unpinned="$(jq -r '.packages | to_entries[] | select(.key != "") | select(((.value.resolved // "") | startswith("https://registry.npmjs.org/") | not) or ((.value.integrity // "") | startswith("sha512-") | not)) | .key' "$lock")"
+          [[ -z "$unpinned" ]] || { echo "the lock file must be regenerated: these packages have no npm registry address or sha512 integrity: $unpinned"; exit 1; }
+          npm ci --ignore-scripts --no-audit --no-fund --prefix platform/solution/t12
+          [[ -x platform/solution/t12/node_modules/.bin/tsx ]] || { echo "the runner was not installed"; exit 1; }
+
+      - name: Check the agent files (dev rules)
+        env:
+          npm_config_ignore_scripts: "true"
+        run: |
+          set -euo pipefail
+          bad="$(find "solution/$AGENT_DIR" -mindepth 1 ! -type f ! -type d -print)"
+          [[ -z "$bad" ]] || { echo "the agent folder holds something that is not a regular file or folder: $bad"; exit 1; }
+          platform/solution/t12/node_modules/.bin/tsx platform/solution/t12/deploy/release-dev-ci.ts check --agent "solution/$AGENT_DIR" | tee -a "$GITHUB_STEP_SUMMARY"

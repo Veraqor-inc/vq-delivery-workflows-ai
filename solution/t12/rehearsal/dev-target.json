@@ -1,0 +1,7 @@
+{
+  "comment": "Where a T12 dev release may go, and who may approve it (templates/solution/t12/deploy/dev-release.ts). Dev only. The lists hold the dev project and the named approvers recorded in reviewed changes; an endpoint or approver not listed is refused. foundryAccountId is the ARM id of the Foundry account the dev project lives in: the guardrail is sent as <foundryAccountId>/raiPolicies/<guardrail>. Never list a customer tenant's project here.",
+  "environment": "dev",
+  "projectEndpoints": ["https://aif-vqbench-dev.services.ai.azure.com/api/projects/proj-t12sample-dev"],
+  "approvers": ["7d25a982-f1ed-4065-b7dc-4efac86bb342"],
+  "foundryAccountId": "/subscriptions/d65e90dc-16a7-4496-bc81-7abb19c9ca57/resourceGroups/rg-vqbench-dev/providers/Microsoft.CognitiveServices/accounts/aif-vqbench-dev"
+}

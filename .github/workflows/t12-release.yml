@@ -1,0 +1,153 @@
+# The ai family's reusable RELEASE workflow for T12 (modelled on T8's templates/solution/t8/release/release.yml).
+# LOCAL TEMPLATE: published in the ai family's platform repository only after review, as
+# .github/workflows/t12-release.yml (T12's own workflow names; T8 already uses release.yml there). t12-deploy.yml
+# verifies the attestation against exactly that name. Its rules are checked by test/t12-dev-deploy-workflow.test.ts.
+#
+# Build ONCE, deploy many. Two jobs, so that no job that reads the solution's files ever holds an identity:
+#  - build:  checks out the merge commit and packs the agent folder as agent.tar (regular files only, sorted, fixed
+#            owner and time, so the same files give the same bytes), an SBOM, and manifest.json. Packs one file,
+#            release.tar. Permissions contents: read only: no id-token, no secrets, no environment, no Azure.
+#  - attest: never checks out anything. It downloads release.tar, checks its digest against the build and its
+#            members against the manifest, and only then signs build provenance and the SBOM. id-token: write is for
+#            Sigstore's certificate only; the token names no environment, so no Azure federated credential matches.
+#
+# release.tar holds: agent.tar, sbom.spdx.json and manifest.json (the commit, the run, and each file's sha256). The
+# agent files are checked against the dev rules by the deploy (release-dev-ci.ts), with the platform's code.
+name: release
+
+on:
+  workflow_call:
+    inputs:
+      agent-directory:
+        description: Folder of the agent (agent.yaml, instructions.md, evals.jsonl)
+        type: string
+        required: true
+    outputs:
+      digest:
+        description: sha256 digest of release.tar (sha256:<64 hex>)
+        value: ${{ jobs.attest.outputs.digest }}
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    env:
+      AGENT_DIR: ${{ inputs.agent-directory }}
+      OUT: ${{ github.workspace }}/release-out
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "a release is built from main only"; exit 1; }
+          [[ "$AGENT_DIR" =~ ^[A-Za-z0-9._/-]{1,150}$ && "$AGENT_DIR" != *..* ]] || { echo "agent-directory must be a plain path"; exit 1; }
+          test -f "$AGENT_DIR/agent.yaml" || { echo "$AGENT_DIR/agent.yaml is required"; exit 1; }
+          mkdir -p "$OUT"
+
+      # agent.tar: regular files only (no link: the agent loader refuses links too), sorted, fixed owner and time.
+      - name: Pack the agent files
+        run: |
+          set -euo pipefail
+          bad="$(find "$AGENT_DIR" -mindepth 1 ! -type f ! -type d -print)"
+          [[ -z "$bad" ]] || { echo "the agent folder holds something that is not a regular file or folder: $bad"; exit 1; }
+          (cd "$AGENT_DIR" && find . -type f | sed 's#^\./##' | LC_ALL=C sort > "$RUNNER_TEMP/agent.list")
+          [[ -s "$RUNNER_TEMP/agent.list" ]] || { echo "the agent folder holds no files"; exit 1; }
+          tar --owner=0 --group=0 --numeric-owner --mtime='@0' -C "$AGENT_DIR" -cf "$OUT/agent.tar" -T "$RUNNER_TEMP/agent.list"
+
+      # Syft's release binary, the same pin as T1, T7 and T8 (version and SHA-256 read back in review). Runs only in a
+      # job with no identity.
+      - name: Make the SBOM (SPDX)
+        shell: bash
+        env:
+          SYFT_VERSION: "1.57.1"
+          SYFT_SHA256: "bf52519eb57f675d47c07d43213cb6dff6449f3d6d1147ff6701ed91f44eef0c"
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          [[ "$SYFT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$SYFT_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "the Syft pin is not filled in: refused"; exit 1; }
+          [[ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] || { echo "the SBOM step must not run in a job that can mint an OIDC token"; exit 1; }
+          tool="$RUNNER_TEMP/syft-bin"; rm -rf "$tool"; mkdir -p "$tool"
+          curl -sSfL --proto '=https' --max-time 120 -o "$tool/syft.tar.gz" "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "$SYFT_SHA256  $tool/syft.tar.gz" | sha256sum -c --strict --quiet -
+          tar -xzf "$tool/syft.tar.gz" -C "$tool" --no-same-owner --no-same-permissions syft
+          [[ -f "$tool/syft" && ! -L "$tool/syft" ]] || { echo "the Syft archive holds no syft binary"; exit 1; }
+          chmod 0755 "$tool/syft"
+          "$tool/syft" scan dir:. --exclude './release-out/**' --source-name "$GITHUB_REPOSITORY" --source-version "$GITHUB_SHA" -o "spdx-json=release-out/sbom.spdx.json" -q
+          jq -e '.spdxVersion == "SPDX-2.3"' release-out/sbom.spdx.json > /dev/null || { echo "the SBOM is not SPDX 2.3 JSON"; exit 1; }
+          rm -rf "$tool"
+
+      - name: Pack release.tar and record its digest
+        id: pack
+        run: |
+          set -euo pipefail
+          cd "$OUT"
+          for f in agent.tar sbom.spdx.json; do [[ -f "$f" && ! -L "$f" && -s "$f" ]] || { echo "$f is missing or not a regular file"; exit 1; }; done
+          jq -n --arg commit "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" \
+            --arg agent "$(sha256sum agent.tar | cut -d' ' -f1)" --arg sbom "$(sha256sum sbom.spdx.json | cut -d' ' -f1)" \
+            '{commit: $commit, repository: $repo, run: $run, files: {"agent.tar": $agent, "sbom.spdx.json": $sbom}}' > manifest.json
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' -cf "$GITHUB_WORKSPACE/release.tar" agent.tar sbom.spdx.json manifest.json
+          digest="sha256:$(sha256sum "$GITHUB_WORKSPACE/release.tar" | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Release digest: $digest (commit $GITHUB_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release.tar
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release
+          path: release.tar
+          retention-days: 30
+          if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+    env:
+      BUILT_DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - name: "Download release.tar (no checkout: nothing from the solution runs here)"
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+
+      - name: Check the digest matches the build and the members match the manifest
+        id: check
+        run: |
+          set -euo pipefail
+          digest="sha256:$(sha256sum release.tar | cut -d' ' -f1)"
+          [[ "$digest" == "$BUILT_DIGEST" ]] || { echo "digest mismatch: built $BUILT_DIGEST, downloaded $digest"; exit 1; }
+          bad="$(tar -tvf release.tar | cut -c1 | grep -v '^[-d]$' || true)"
+          [[ -z "$bad" ]] || { echo "release.tar holds a member that is not a regular file or folder"; exit 1; }
+          [[ "$(tar -tf release.tar | LC_ALL=C sort | tr '\n' ' ')" == "agent.tar manifest.json sbom.spdx.json " ]] || { echo "release.tar must hold exactly agent.tar, manifest.json and sbom.spdx.json"; exit 1; }
+          tar -xf release.tar --no-same-owner --no-same-permissions agent.tar sbom.spdx.json manifest.json
+          for f in agent.tar sbom.spdx.json; do
+            [[ "$(jq -r --arg f "$f" '.files[$f]' manifest.json)" == "$(sha256sum "$f" | cut -d' ' -f1)" ]] || { echo "$f does not match the manifest"; exit 1; }
+          done
+          [[ "$(jq -r '.commit' manifest.json)" == "$GITHUB_SHA" ]] || { echo "the manifest's commit is not this commit"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance (release.tar)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release.tar
+
+      - name: Attest the SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: release.tar
+          sbom-path: sbom.spdx.json

@@ -1,0 +1,10 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "../../..",
+    "noEmit": true,
+    "composite": false,
+    "declaration": false
+  },
+  "include": ["deploy", "ops", "../../../test/t12-*.test.ts"]
+}

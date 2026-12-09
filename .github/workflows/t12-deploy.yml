@@ -1,0 +1,317 @@
+# The ai family's reusable DEPLOY workflow for T12, DEV ONLY (modelled on T8's templates/solution/t8/release/deploy.yml,
+# with the same order of controls). LOCAL TEMPLATE: it is published in the ai family's platform repository only after
+# review (nothing is pushed from here), as .github/workflows/t12-deploy.yml: T8 already uses deploy.yml there, so
+# T12's workflows have their own names (the catalogue's t12.template.json: deployWorkflow t12-deploy.yml,
+# releaseWorkflow t12-release.yml, checkWorkflow t12-check.yml). qa, uat and prod are refused at the first step: they
+# wait for T12 to become available. Its rules are checked by test/t12-dev-deploy-workflow.test.ts.
+#
+# The order is the control, top to bottom:
+#   1. check the inputs: environment dev only, after a push to main only, the platform's gate address set;
+#   2. check from the job's own OIDC token that this is the platform's t12-deploy.yml at the pinned commit;
+#   3. deploy values from the engine, for this merge commit: the deploy client ID, the tenant and subscription, the
+#      dev project endpoint, and the merge card's record (who asked, who approved, which card, synthetic data only).
+#      No GitHub variable holds them. The engine answers only this workflow at a commit it lists
+#      (RELEASE_GATE_T12_DEV_WORKFLOWS), from a registered T12 project's repository; otherwise nothing touches Azure;
+#   4. get release.tar from this release run, and check its digest and attestation (signer = the platform's
+#      t12-release.yml at the pinned commit, from main at the merge commit, GitHub-hosted runner);
+#   5. check out the platform's T12 code at the pinned commit (never the solution repository), and install its
+#      runner from the committed lock file with npm ci, install scripts off;
+#   6. check the agent folder from the release (dev rules; no tools, no knowledge: F4);
+#   7. read the last deploy log (an artifact of an earlier push run on main of this repository);
+#   8. sign in to Azure (OIDC, no secret);
+#   9. devRelease, exactly as the manual rehearsal: the endpoint and the approver must be in the platform's committed
+#      rehearsal/dev-target.json (F1), the approver must not be the requester, the version is read back, rolled back
+#      to the last good version when refused, and the smoke question must be answered (F2) before it becomes the
+#      last good version. The deploy log is kept as an artifact either way;
+#  10. sign out.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev (the only environment T12 deploys to before it is available)
+        type: string
+        required: true
+      release-run-id:
+        description: The workflow run that built release.tar
+        type: string
+        required: true
+      artifact-digest:
+        description: sha256:<64 hex> of release.tar
+        type: string
+        required: true
+      platform-repository:
+        description: owner/name of the platform workflow repository T12 is published in
+        type: string
+        required: true
+      platform-sha:
+        description: The full commit SHA of the platform repository this workflow is called at
+        type: string
+        required: true
+
+permissions: {}
+
+# FIXED BY THE PLATFORM: filled in when published; left unfilled, every deploy stops at "Check inputs". None is secret.
+env:
+  RELEASE_GATE_URL: https://ca-vqbench-engine.agreeablehill-d77b7657.westus3.azurecontainerapps.io/release/gate
+  RELEASE_GATE_AUDIENCE: api://vq-release-gate
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: t12-deploy-dev-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+      attestations: read
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RELEASE_RUN_ID: ${{ inputs.release-run-id }}
+      ARTIFACT_DIGEST: ${{ inputs.artifact-digest }}
+      PLATFORM_REPOSITORY: ${{ inputs.platform-repository }}
+      PLATFORM_SHA: ${{ inputs.platform-sha }}
+      LOG_FILE: ${{ github.workspace }}/t12-dev-deploy-log.jsonl
+      RESULT_FILE: ${{ github.workspace }}/t12-dev-rehearsal-result.json
+    steps:
+      - name: Check inputs (dev only, after a push to main only; the platform's gate address)
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || { echo "deploys run from main only"; exit 1; }
+          [[ "$ENV_NAME" == "dev" ]] || { echo "T12 deploys to dev only until it is available: $ENV_NAME is refused" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          [[ "$GITHUB_EVENT_NAME" == "push" ]] || { echo "dev deploys only after a push to main"; exit 1; }
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "no commit"; exit 1; }
+          [[ "$RELEASE_RUN_ID" =~ ^[0-9]{1,20}$ ]] || { echo "release-run-id must be a run number"; exit 1; }
+          [[ "$RELEASE_RUN_ID" == "$GITHUB_RUN_ID" ]] || { echo "dev deploys only the release built in this run"; exit 1; }
+          [[ "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "artifact-digest must be sha256:<64 hex>"; exit 1; }
+          [[ "$PLATFORM_REPOSITORY" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "platform-repository must be owner/name"; exit 1; }
+          [[ "$PLATFORM_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "platform-sha must be a full commit SHA"; exit 1; }
+          https='^https://[A-Za-z0-9.-]+(:[0-9]{2,5})?/[A-Za-z0-9/._-]*$'
+          audience='^[A-Za-z0-9:/._-]{3,200}$'
+          [[ "$RELEASE_GATE_URL" =~ $https && "$RELEASE_GATE_AUDIENCE" =~ $audience ]] || { echo "the platform's gate address and audience are not set"; exit 1; }
+          [[ "${RELEASE_GATE_AUDIENCE,,}" != *azureadtokenexchange* ]] || { echo "an Azure token-exchange audience is never a gate audience"; exit 1; }
+          echo "Deploying T12 release $ARTIFACT_DIGEST to dev (run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check this job runs the platform deploy workflow at the pinned commit
+        run: |
+          set -euo pipefail
+          token="$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=platform-self-check" | jq -r '.value')"
+          [[ -n "$token" && "$token" != "null" ]] || { echo "no OIDC token"; exit 1; }
+          echo "::add-mask::$token"
+          payload="$(cut -d. -f2 <<<"$token" | tr '_-' '/+')"
+          while (( ${#payload} % 4 )); do payload+="="; done
+          claims="$(base64 -d <<<"$payload")"
+          ref="$(jq -r '.job_workflow_ref // ""' <<<"$claims")"; sha="$(jq -r '.job_workflow_sha // ""' <<<"$claims")"
+          [[ "$ref" == "$PLATFORM_REPOSITORY/.github/workflows/t12-deploy.yml@$PLATFORM_SHA" && "$sha" == "$PLATFORM_SHA" ]] || { echo "this job does not run $PLATFORM_REPOSITORY t12-deploy.yml at $PLATFORM_SHA (it runs $ref)"; exit 1; }
+
+      # As T8 (ruling 4a): the values come from the engine's record of this project, asked with this job's own OIDC
+      # token (the gate's audience). For T12 the answer also carries the merge card's record for THIS merge commit. The
+      # settings are checked here before they are written to GITHUB_ENV under fixed names; the release record is written
+      # to a file in the runner's temp folder and checked again by release-dev-ci.ts. Fails closed: any refusal (another
+      # workflow or commit, an unregistered repository, no merge card for this commit) stops the job here, before any
+      # Azure sign-in.
+      - name: Deploy values from the engine (client ID, settings and the merge card's record, before any Azure sign-in)
+        run: |
+          set -euo pipefail
+          token="$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$RELEASE_GATE_AUDIENCE" | jq -r '.value')"
+          [[ -n "$token" && "$token" != "null" ]] || { echo "no OIDC token for the gate"; exit 1; }
+          echo "::add-mask::$token"
+          body="$(jq -n --arg environment "$ENV_NAME" --arg commit "$GITHUB_SHA" '{request: "deploy-values", template: "T12", environment: $environment, commit: $commit}')"
+          code="$(curl -sS --max-time 30 -o values.json -w '%{http_code}' -X POST "$RELEASE_GATE_URL" -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data "$body" || echo 000)"
+          decision="$(jq -r '.decision // "none"' values.json 2>/dev/null || echo none)"
+          reason="$(jq -r '.reason // "no answer" | tostring | .[0:300]' values.json 2>/dev/null || echo "no answer")"
+          clientId="$(jq -r '.azureClientId // ""' values.json 2>/dev/null || true)"
+          tenant="$(jq -r '.settings.AZURE_TENANT_ID // "" | strings' values.json 2>/dev/null || true)"
+          subscription="$(jq -r '.settings.AZURE_SUBSCRIPTION_ID // "" | strings' values.json 2>/dev/null || true)"
+          endpoint="$(jq -r '.settings.T12_PROJECT_ENDPOINT // "" | strings' values.json 2>/dev/null || true)"
+          jq -c '.release // {}' values.json > "$RUNNER_TEMP/t12-release.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/t12-release.json"
+          rm -f values.json
+          [[ "$code" == "200" && "$decision" == "go" ]] || { echo "Deploy values: refused ($code): $reason" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          for v in "$clientId" "$tenant" "$subscription"; do [[ "$v" =~ $guid ]] || { echo "Deploy values: the client, tenant or subscription is not a GUID: refused"; exit 1; }; done
+          project='^https://[a-z0-9][a-z0-9-]*[.]services[.]ai[.]azure[.]com/api/projects/[A-Za-z0-9][A-Za-z0-9_-]*$'
+          [[ "$endpoint" =~ $project ]] || { echo "Deploy values: T12_PROJECT_ENDPOINT is not a Foundry project endpoint: refused"; exit 1; }
+          [[ "$(jq -r '.commit // ""' "$RUNNER_TEMP/t12-release.json")" == "$GITHUB_SHA" ]] || { echo "Deploy values: the merge card's record is not for this merge commit: refused" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          { echo "AZURE_CLIENT_ID=$clientId"; echo "AZURE_TENANT_ID=$tenant"; echo "AZURE_SUBSCRIPTION_ID=$subscription"; echo "T12_PROJECT_ENDPOINT=$endpoint"; } >> "$GITHUB_ENV"
+          echo "Deploy values for dev: from the engine's record (project $endpoint)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Download release.tar from this release run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+          run-id: ${{ inputs.release-run-id }}
+          github-token: ${{ github.token }}
+
+      # T12's release carries agent.tar (the agent folder: agent.yaml, instructions, evals), the SBOM and manifest.json.
+      - name: Verify the digest, the signer, the source and the attestation, then unpack the agent files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          digest="sha256:$(sha256sum release/release.tar | cut -d' ' -f1)"
+          [[ "$digest" == "$ARTIFACT_DIGEST" ]] || { echo "digest mismatch: expected $ARTIFACT_DIGEST, got $digest"; exit 1; }
+          gh attestation verify release/release.tar \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$PLATFORM_REPOSITORY/.github/workflows/t12-release.yml" \
+            --signer-digest "$PLATFORM_SHA" \
+            --source-ref refs/heads/main \
+            --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners
+          gh attestation verify release/release.tar \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$PLATFORM_REPOSITORY/.github/workflows/t12-release.yml" \
+            --signer-digest "$PLATFORM_SHA" \
+            --source-ref refs/heads/main \
+            --source-digest "$GITHUB_SHA" \
+            --predicate-type https://spdx.dev/Document/v2.3 \
+            --deny-self-hosted-runners > /dev/null
+          bad="$(tar -tvf release/release.tar | cut -c1 | grep -v '^[-d]$' || true)"
+          [[ -z "$bad" ]] || { echo "release.tar holds a member that is not a regular file or folder"; exit 1; }
+          dups="$(tar -tf release/release.tar | sed -e 's#^\(\./\)*##' -e 's#/*$##' | grep -v '^$' | sort | uniq -d || true)"
+          [[ -z "$dups" ]] || { echo "release.tar holds two members with the same name"; exit 1; }
+          mkdir -p unpacked && tar -xf release/release.tar -C unpacked --no-same-owner --no-same-permissions
+          (cd unpacked && for f in agent.tar sbom.spdx.json; do
+            want="$(jq -r --arg f "$f" '.files[$f]' manifest.json)"; got="$(sha256sum "$f" | cut -d' ' -f1)"
+            [[ "$want" == "$got" ]] || { echo "$f does not match the manifest"; exit 1; }
+          done)
+          [[ "$(jq -r '.commit // ""' unpacked/manifest.json)" == "$GITHUB_SHA" ]] || { echo "the manifest's commit is not this merge commit"; exit 1; }
+          bad="$(tar -tvf unpacked/agent.tar | cut -c1 | grep -v '^[-d]$' || true)"
+          [[ -z "$bad" ]] || { echo "agent.tar holds a member that is not a regular file or folder"; exit 1; }
+          if tar -tf unpacked/agent.tar | grep -Eq '(^/|(^|/)\.\.(/|$))'; then echo "agent.tar holds an absolute path or ..: refused"; exit 1; fi
+          mkdir -p release-agent && tar -xf unpacked/agent.tar -C release-agent --no-same-owner --no-same-permissions
+          echo "Attestation verified for $digest (commit $GITHUB_SHA, signed by t12-release.yml at $PLATFORM_SHA)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out the platform's T12 code (never the solution repository)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: ${{ inputs.platform-repository }}
+          ref: ${{ inputs.platform-sha }}
+          path: platform
+          persist-credentials: false
+          sparse-checkout: solution/t12
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+
+      # The runner (tsx) comes only from the platform's committed solution/t12/package-lock.json, at the pinned platform
+      # commit: every package from the public npm registry with a sha512 integrity, npm ci (exactly the lock file) and no
+      # install scripts. A lock file without them is refused, so nothing is fetched by name or version alone.
+      - name: Install the platform's T12 runner (npm ci from the committed lock file, install scripts off)
+        run: |
+          set -euo pipefail
+          lock=platform/solution/t12/package-lock.json
+          [[ -f "$lock" && -f platform/solution/t12/package.json ]] || { echo "the platform's solution/t12 has no package.json and lock file"; exit 1; }
+          [[ "$(jq -r '.scripts // {} | length' platform/solution/t12/package.json)" == "0" ]] || { echo "solution/t12/package.json must have no scripts"; exit 1; }
+          [[ "$(jq -r '.lockfileVersion' "$lock")" == "3" ]] || { echo "the lock file must be lockfileVersion 3"; exit 1; }
+          unpinned="$(jq -r '.packages | to_entries[] | select(.key != "") | select(((.value.resolved // "") | startswith("https://registry.npmjs.org/") | not) or ((.value.integrity // "") | startswith("sha512-") | not)) | .key' "$lock")"
+          [[ -z "$unpinned" ]] || { echo "the lock file must be regenerated: these packages have no npm registry address or sha512 integrity: $unpinned"; exit 1; }
+          npm ci --ignore-scripts --no-audit --no-fund --prefix platform/solution/t12
+          [[ -x platform/solution/t12/node_modules/.bin/tsx ]] || { echo "the runner was not installed"; exit 1; }
+          echo "T12 runner: tsx $(jq -r '.packages["node_modules/tsx"].version' "$lock") from the platform's lock file" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Before any Azure sign-in: the agent files pass the dev checks.
+      - name: Check the agent files (dev rules; no tools, no knowledge)
+        env:
+          npm_config_ignore_scripts: "true"
+        run: |
+          set -euo pipefail
+          platform/solution/t12/node_modules/.bin/tsx platform/solution/t12/deploy/release-dev-ci.ts check --agent release-agent
+
+      # The deploy log decides the last good version and the refused versions (F2, F3). It is kept as an artifact of
+      # the push runs on main of this repository: only those are read, so a pull request's run cannot plant one.
+      - name: Read the last deploy log (an earlier push run on main of this repository)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -f "$LOG_FILE"
+          # Newest first: the push runs on main of this repository, then the first one that kept a deploy log.
+          gh run list --repo "$GITHUB_REPOSITORY" --branch main --event push --limit 30 \
+            --json databaseId,headBranch,event --jq '.[] | [.databaseId, .headBranch, .event] | @tsv' > runs.tsv
+          found=""
+          while IFS=$'\t' read -r run branch event; do
+            [[ "$run" =~ ^[0-9]{1,20}$ && "$branch" == "main" ]] || continue
+            [[ "$event" == "push" ]] || continue
+            [[ "$run" != "$GITHUB_RUN_ID" ]] || continue
+            id=""; size=""
+            art="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?name=t12-dev-deploy-log" --jq 'first(.artifacts[] | select(.expired == false)) | [.id, .size_in_bytes] | @tsv')"
+            [[ -n "$art" ]] || continue
+            IFS=$'\t' read -r id size <<<"$art"
+            [[ "$id" =~ ^[0-9]{1,20}$ && "$size" =~ ^[0-9]{1,8}$ ]] || continue
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > log.zip
+            unzip -p log.zip t12-dev-deploy-log.jsonl > "$LOG_FILE"
+            rm -f log.zip
+            found="$run"
+            break
+          done < runs.tsv
+          rm -f runs.tsv
+          if [[ -n "$found" ]]; then
+            echo "Deploy log: from run $found ($(wc -l < "$LOG_FILE") entries)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Deploy log: none yet (first dev deploy, or the last log expired)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Actions-policy replacement for azure/login, as T8: inline OIDC sign-in with the Azure CLI already on the runner.
+      - name: Sign in to Azure (OIDC, the dev deploy identity)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/az-oidc-login.sh" <<'LOGIN'
+          az_oidc_login() {
+            set +x
+            local guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' t tenant sub user kind
+            [[ "${AZURE_CLIENT_ID:-}" =~ $guid && "${AZURE_TENANT_ID:-}" =~ $guid && "${AZURE_SUBSCRIPTION_ID:-}" =~ $guid ]] || { echo "sign-in: the client, tenant or subscription is not a GUID"; return 1; }
+            [[ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" && -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]] || { echo "sign-in: this job has no id-token: write"; return 1; }
+            t="$(curl -sSf --proto '=https' --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api%3A%2F%2FAzureADTokenExchange" | jq -r '.value')"
+            [[ -n "$t" && "$t" != "null" ]] || { echo "sign-in: no OIDC token"; return 1; }
+            echo "::add-mask::$t"
+            az login --service-principal -u "$AZURE_CLIENT_ID" --tenant "$AZURE_TENANT_ID" --federated-token "$t" --allow-no-subscriptions -o none
+            t=""; unset t
+            az account set --subscription "$AZURE_SUBSCRIPTION_ID" -o none
+            read -r tenant sub user kind < <(az account show --query "[tenantId, id, user.name, user.type]" -o tsv | tr '\n' ' '; echo)
+            [[ "$tenant" == "$AZURE_TENANT_ID" && "$sub" == "$AZURE_SUBSCRIPTION_ID" && "$user" == "$AZURE_CLIENT_ID" && "$kind" == "servicePrincipal" ]] || { echo "sign-in: signed in as something other than the dev deploy identity"; return 1; }
+            echo "Signed in: tenant $tenant, subscription $sub, client $user"
+          }
+          LOGIN
+          source "$RUNNER_TEMP/az-oidc-login.sh"
+          az_oidc_login
+
+      # The same devRelease as the manual rehearsal (dev-release.ts): checks, deploy with read-back and rollback to the
+      # last good version, then the smoke question. Exit 2: deployed but not answering (no deploy record, F2).
+      - name: Deploy the agent to dev and ask its smoke question
+        env:
+          npm_config_ignore_scripts: "true"
+        run: |
+          set -euo pipefail
+          set +e
+          platform/solution/t12/node_modules/.bin/tsx platform/solution/t12/deploy/release-dev-ci.ts release --agent release-agent \
+            --release "$RUNNER_TEMP/t12-release.json" --endpoint "$T12_PROJECT_ENDPOINT" --log "$LOG_FILE" --out "$RESULT_FILE"
+          status=$?
+          set -e
+          case "$status" in
+            0) echo "Dev deploy: WORKING (the agent answered its smoke question)" | tee -a "$GITHUB_STEP_SUMMARY" ;;
+            2) echo "Dev deploy: NOT WORKING (deployed, but the agent did not answer; the last good version stays)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1 ;;
+            *) echo "Dev deploy: refused or failed (see the log above)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1 ;;
+          esac
+
+      - name: Keep the deploy log
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: t12-dev-deploy-log
+          path: ${{ github.workspace }}/t12-dev-deploy-log.jsonl
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Sign out of Azure
+        if: always()
+        run: az logout || true; az account clear || true
