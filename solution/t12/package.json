@@ -1,0 +1,13 @@
+{
+  "name": "t12-platform-code",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The platform's T12 deploy code runner (tsx), installed by the T12 workflows with npm ci --ignore-scripts",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "tsx": "4.19.2"
+  }
+}
