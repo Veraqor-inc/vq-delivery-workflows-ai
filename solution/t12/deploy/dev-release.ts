@@ -65,6 +65,8 @@ export interface ReleaseApproval {
   decidedAt: string;
   /** The approval card (in Teams) the decision was made on (for the audit). */
   cardId: string;
+  /** 11 Dec 2026 (Omar): the engine accepted the requester's own approval under solo-owner mode (dev, made-up data). */
+  soloOwnerDev?: boolean;
 }
 
 /** templates/solution/t12/rehearsal/dev-target.json: where a dev release may go, and who may approve it. */
@@ -182,7 +184,7 @@ export function checkDevRelease(o: { request: AgentRequest; approval?: ReleaseAp
     const by = person(approval.decidedBy);
     if (!by) problems.push("the approval does not say who decided");
     else {
-      if (by === person(request.requestedBy)) problems.push("the person who asked cannot approve their own request");
+      if (by === person(request.requestedBy) && !(approval.soloOwnerDev === true && request.environment === "dev" && request.syntheticDataOnly === true)) problems.push("the person who asked cannot approve their own request");
       if (approvers.length && !approvers.includes(by)) problems.push(`${approval.decidedBy} is not a named approver for T12 dev releases (dev-target.json)`);
     }
     if (approval.agentSha256 !== agentSha256) problems.push(`the approval was for other agent files (${approval.agentSha256}); these are ${agentSha256}: approve again`);
