@@ -16,7 +16,8 @@ import { parseArgs } from "node:util";
  *     files as loaded here (`ciRequestAndApproval`). An answer for another commit is refused (`readEngineRelease`);
  *   - WHERE IT GOES and WHO MAY APPROVE: the platform's committed rehearsal/dev-target.json at the pinned platform
  *     commit (F1). The engine's answer can never widen either list: devRelease refuses an endpoint or an approver the
- *     committed file does not list, and refuses self-approval even in dev;
+ *     committed file does not list, and refuses self-approval, except (11 Dec 2026, Omar) when the engine's record says
+ *     soloOwnerApproval: true (its own solo-owner audit row for that card; internal, made-up data, dev);
  *   - WHICH GUARDRAIL: the same committed dev-target.json names the Foundry account (`foundryAccountId`), and the
  *     guardrail is sent as `<foundryAccountId>/raiPolicies/<guardrail>` (live trial, 9 Dec 2026). The engine does not
  *     serve it, so its answer cannot change which guardrail a dev deploy uses; devRelease refuses a target without it.
@@ -33,6 +34,8 @@ export interface EngineRelease {
   approvalCardId: string;
   commit: string;
   syntheticDataOnly: boolean;
+  /** The engine accepted the requester's own approval under solo-owner mode (dev, made-up data). */
+  soloOwnerApproval?: boolean;
 }
 
 const REQUEST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -59,6 +62,7 @@ export function readEngineRelease(raw: unknown, commit: string): { release?: Eng
   if (!ISO_TIME.test(text("decidedAt"))) problems.push("the engine's release record has no decision time (decidedAt, UTC)");
   if (!CARD_ID.test(text("approvalCardId"))) problems.push("the engine's release record does not name the approval card");
   if (text("commit") !== commit) problems.push(`the engine's approval is for commit ${JSON.stringify(text("commit"))}, not this merge commit ${commit}`);
+  if (r.soloOwnerApproval !== undefined && r.soloOwnerApproval !== true) problems.push("the engine's release record has a malformed soloOwnerApproval");
   if (r.syntheticDataOnly !== true) problems.push("the engine's release record must say syntheticDataOnly: true (dev releases use synthetic data only)");
   if (problems.length) return { problems };
   return {
@@ -71,6 +75,7 @@ export function readEngineRelease(raw: unknown, commit: string): { release?: Eng
       approvalCardId: text("approvalCardId"),
       commit,
       syntheticDataOnly: true,
+      ...(r.soloOwnerApproval === true ? { soloOwnerApproval: true } : {}),
     },
   };
 }
@@ -96,6 +101,7 @@ export function ciRequestAndApproval(release: EngineRelease, agent: AgentFile): 
       decidedBy: release.approvedBy,
       decidedAt: release.decidedAt,
       cardId: release.approvalCardId,
+      ...(release.soloOwnerApproval ? { soloOwnerDev: true } : {}),
     },
   };
 }
