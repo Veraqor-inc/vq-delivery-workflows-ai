@@ -30,6 +30,9 @@ permissions: {}
 
 jobs:
   check:
+    # Named test so a caller job called build-and-test reports "build-and-test / test", the check the
+    # veraqor-solutions protect-main ruleset requires (the same name the T1 and T8 checks report).
+    name: test
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
