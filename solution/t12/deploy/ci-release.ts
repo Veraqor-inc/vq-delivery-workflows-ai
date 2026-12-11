@@ -147,6 +147,8 @@ export interface CiArgs {
   endpoint?: string;
   log: string;
   out: string;
+  /** check only: a JUnit report of the checks (one case per check and per eval case), for the engine's tested count. */
+  report?: string;
 }
 
 export const CI_LOG_FILE = "t12-dev-deploy-log.jsonl";
@@ -168,6 +170,7 @@ export function parseCiArgs(argv: readonly string[]): CiArgs {
       endpoint: { type: "string" },
       log: { type: "string" },
       out: { type: "string" },
+      report: { type: "string" },
     },
   });
   if (!values.agent) throw new Error("--agent <folder> is required");
@@ -176,7 +179,41 @@ export function parseCiArgs(argv: readonly string[]): CiArgs {
     if (!values.endpoint) throw new Error("--endpoint <url> (the dev project from the engine's deploy values) is required");
     if (!PROJECT_ENDPOINT.test(values.endpoint.replace(/\/+$/, ""))) throw new Error("--endpoint is not a Foundry project endpoint");
   } else if (values.release || values.endpoint) {
-    throw new Error("check takes only --agent: it makes no call and deploys nothing");
+    throw new Error("check takes only --agent and --report: it makes no call and deploys nothing");
   }
-  return { command, agent: values.agent, release: values.release, endpoint: values.endpoint, log: values.log ?? CI_LOG_FILE, out: values.out ?? CI_RESULT_FILE };
+  if (values.report !== undefined && (command !== "check" || !/^[A-Za-z0-9._/-]{1,150}$/.test(values.report) || values.report.includes(".."))) throw new Error("--report is for check only, as a plain relative path");
+  return { command, agent: values.agent, release: values.release, endpoint: values.endpoint, log: values.log ?? CI_LOG_FILE, out: values.out ?? CI_RESULT_FILE, ...(values.report ? { report: values.report } : {}) };
+}
+
+/** One JUnit case of the pull-request check: passed when problem is undefined. */
+export interface CheckCase {
+  name: string;
+  problem?: string;
+}
+
+/**
+ * 11 Dec 2026 (Omar, T12 option (a)): the check's results as JUnit XML, so the engine counts real checks as tests
+ * instead of "no test report". One case per check and one per eval case; a failed check is a failed case.
+ */
+export function checkCases(folder: AgentFolderCheck): CheckCase[] {
+  if (!folder.agent) return (folder.problems.length ? folder.problems : ["the agent folder could not be read"]).map((p) => ({ name: "agent folder loads", problem: p }));
+  const agent = folder.agent;
+  const v = validateAgent(agent, { environment: "dev" });
+  const cases: CheckCase[] = [{ name: "agent folder loads" }];
+  cases.push(v.errors.length ? { name: "agent.yaml passes the dev rules (form, model, guardrail)", problem: v.errors.join("; ") } : { name: "agent.yaml passes the dev rules (form, model, guardrail)" });
+  cases.push(agent.tools.length ? { name: "no tools on the dev path (F4)", problem: `agent.yaml lists ${agent.tools.map((t) => t.name).join(", ")}` } : { name: "no tools on the dev path (F4)" });
+  cases.push(agent.knowledge.length ? { name: "no knowledge sources on the dev path (F4)", problem: `agent.yaml lists ${agent.knowledge.join(", ")}` } : { name: "no knowledge sources on the dev path (F4)" });
+  cases.push(smokeQuestion(agent) ? { name: "evals hold a smoke question" } : { name: "evals hold a smoke question", problem: "evals.jsonl has no answer case" });
+  for (const e of agent.evals) cases.push({ name: `eval ${e.id} (${e.category}) is well-formed`, ...(e.question.trim() && e.expected.trim() ? {} : { problem: "the question or the expected behaviour is empty" }) });
+  return cases;
+}
+
+const xmlText = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+export function checkJunit(cases: readonly CheckCase[]): string {
+  const failed = cases.filter((k) => k.problem !== undefined).length;
+  const body = cases
+    .map((k) => `    <testcase classname="t12-check" name="${xmlText(k.name)}"${k.problem === undefined ? " />" : `><failure message="${xmlText(k.problem)}" /></testcase>`}`)
+    .join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites tests="${cases.length}" failures="${failed}">\n  <testsuite name="t12-check" tests="${cases.length}" failures="${failed}">\n${body}\n  </testsuite>\n</testsuites>\n`;
 }
