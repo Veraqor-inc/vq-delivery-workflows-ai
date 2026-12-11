@@ -4,7 +4,7 @@
 # test/t12-dev-deploy-workflow.test.ts.
 #
 # One job, no identity, no secrets, no environment: it reads the pull request's agent folder and runs the platform's
-# own checker (release-dev-ci.ts check, at the pinned platform commit) on it: agent.yaml in the allowed form, an allowed
+# own checker (release-dev-ci.ts check, at the pinned platform commit) on it, and uploads its JUnit report as test-report: agent.yaml in the allowed form, an allowed
 # model and the platform guardrail, a smoke question in the evals, and (dev path, F4) no tools and no knowledge. Nothing
 # from the solution repository is run. The checker's runner (tsx) is installed from the platform's committed
 # solution/t12/package-lock.json with npm ci, install scripts off.
@@ -86,4 +86,15 @@ jobs:
           set -euo pipefail
           bad="$(find "solution/$AGENT_DIR" -mindepth 1 ! -type f ! -type d -print)"
           [[ -z "$bad" ]] || { echo "the agent folder holds something that is not a regular file or folder: $bad"; exit 1; }
-          platform/solution/t12/node_modules/.bin/tsx platform/solution/t12/deploy/release-dev-ci.ts check --agent "solution/$AGENT_DIR" | tee -a "$GITHUB_STEP_SUMMARY"
+          platform/solution/t12/node_modules/.bin/tsx platform/solution/t12/deploy/release-dev-ci.ts check --agent "solution/$AGENT_DIR" --report test-report/t12-check.xml | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # 11 Dec 2026 (Omar, T12 option (a)): the checks as a JUnit report, so the engine counts them as tests. Uploaded
+      # even when the check failed, so the failed cases show. Nothing secret is in it (check names and problems only).
+      - name: Upload the check report
+        if: ${{ always() && hashFiles('test-report/t12-check.xml') != '' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: test-report
+          path: test-report/t12-check.xml
+          retention-days: 14
+          if-no-files-found: error

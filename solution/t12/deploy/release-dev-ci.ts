@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { checkAgentFolder, ciRequestAndApproval, parseCiArgs, parseDeployLog, readEngineRelease, type CiArgs } from "./ci-release.js";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { checkAgentFolder, checkCases, checkJunit, ciRequestAndApproval, parseCiArgs, parseDeployLog, readEngineRelease, type CiArgs } from "./ci-release.js";
 import { devRelease, DevReleaseRefused } from "./dev-release.js";
 import { TOKEN_SCOPE, type HttpClient } from "./foundry-deploy.js";
 import { readCommittedDevTarget } from "./rehearse-options.js";
@@ -10,7 +11,7 @@ import { readCommittedDevTarget } from "./rehearse-options.js";
  * the solution repository). Dev only. The runner (tsx) is installed first with
  * `npm ci --ignore-scripts --prefix solution/t12`, from the committed solution/t12/package-lock.json.
  *
- *   solution/t12/node_modules/.bin/tsx solution/t12/deploy/release-dev-ci.ts check --agent <folder>
+ *   solution/t12/node_modules/.bin/tsx solution/t12/deploy/release-dev-ci.ts check --agent <folder> [--report <file>]
  *       release/check.yml (published as t12-check.yml), on every pull request: the agent folder passes the dev
  *       checks. No call, no identity.
  *   solution/t12/node_modules/.bin/tsx solution/t12/deploy/release-dev-ci.ts release --agent <folder> --release <file> --endpoint <url>
@@ -38,6 +39,10 @@ try {
 }
 
 const folder = checkAgentFolder(args.agent);
+if (args.report) {
+  mkdirSync(dirname(args.report), { recursive: true });
+  writeFileSync(args.report, checkJunit(checkCases(folder)));
+}
 for (const w of folder.warnings) console.log(`warning: ${w}`);
 if (!folder.agent || folder.problems.length) fail(`agent folder refused:\n  ${folder.problems.join("\n  ")}`);
 const agent = folder.agent;
